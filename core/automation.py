@@ -1,177 +1,169 @@
 """
-IRIS — Computer Automation Module
-===================================
-Mouse movement, clicks, scrolling, keyboard typing, hotkeys —
-everything pyautogui and pynput can do.
-All actions are logged for the agent's verification loop.
+IRIS — Computer Automation
+===========================
+Mouse, keyboard and clipboard, in real desktop coordinates on any monitor.
 """
 
 import logging
-import time
 import platform
-from typing import Optional, Tuple
+import time
+from typing import List, Optional, Tuple
 
-import pyautogui
-from pynput import mouse as pynput_mouse, keyboard as pynput_keyboard
-from pynput.mouse import Controller as MouseController
-from pynput.keyboard import Controller as KeyboardController, Key, HotKey
+if platform.system() == "Windows":
+    # Must happen before any window or capture, or scaled displays misplace clicks.
+    import ctypes
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except OSError:
+        pass       # already set
 
-from config import AGENT_STEP_DELAY
+from pynput import mouse as pynput_mouse
+from pynput.keyboard import Controller as KeyboardController, Key, KeyCode
+from pynput.mouse import Button, Controller as MouseController
+
+from config import ACTION_PAUSE
 
 logger = logging.getLogger(__name__)
-
-# ── Safety settings ────────────────────────────────────────────
-pyautogui.FAILSAFE = True          # Move mouse to corner to abort
-pyautogui.PAUSE = AGENT_STEP_DELAY  # Delay between every pyautogui call
-
 _mouse = MouseController()
 _kb = KeyboardController()
+_placed: Optional[Tuple[int, int]] = None      # where IRIS last put the cursor
+
+
+class FailSafeException(Exception):
+    """The user pushed the mouse into the top-left corner to stop IRIS."""
+
+
+def check_failsafe():
+    position = get_mouse_position()
+    if position == (0, 0) and _placed != (0, 0):
+        raise FailSafeException()
 
 
 # ──────────────────────────────────────────────────────────────
-# MOUSE ACTIONS
+# MOUSE
 # ──────────────────────────────────────────────────────────────
 
 def get_mouse_position() -> Tuple[int, int]:
-    pos = pyautogui.position()
-    return (pos.x, pos.y)
+    x, y = _mouse.position
+    return int(x), int(y)
 
 
-def move_mouse(x: int, y: int, duration: float = 0.3):
-    """Smoothly move the mouse to absolute screen coordinates."""
-    logger.info("Mouse → (%d, %d)", x, y)
-    pyautogui.moveTo(x, y, duration=duration)
+def move_mouse(x: int, y: int):
+    global _placed
+    check_failsafe()
+    _mouse.position = (x, y)
+    _placed = (x, y)
+    time.sleep(ACTION_PAUSE)
 
 
-def click(x: Optional[int] = None, y: Optional[int] = None, button: str = "left"):
-    """Click at current or specified position."""
-    if x is not None and y is not None:
-        pyautogui.click(x, y, button=button)
-        logger.info("Click %s @ (%d, %d)", button, x, y)
-    else:
-        pyautogui.click(button=button)
-        logger.info("Click %s @ current position", button)
+def click(x: int, y: int, button: str = "left", count: int = 1):
+    move_mouse(x, y)
+    _mouse.click(Button[button], count)
+    time.sleep(ACTION_PAUSE)
 
 
 def double_click(x: int, y: int):
-    pyautogui.doubleClick(x, y)
-    logger.info("Double-click @ (%d, %d)", x, y)
+    click(x, y, count=2)
 
 
 def right_click(x: int, y: int):
-    pyautogui.rightClick(x, y)
-    logger.info("Right-click @ (%d, %d)", x, y)
+    click(x, y, button="right")
 
 
-def drag(x1: int, y1: int, x2: int, y2: int, duration: float = 0.5):
-    pyautogui.dragTo(x2, y2, duration=duration, mouseDownUp=True)
-    logger.info("Drag (%d,%d) → (%d,%d)", x1, y1, x2, y2)
+def click_many(points: List[Tuple[int, int]], button: str = "left", hold: str = ""):
+    """Click several points in order, optionally holding a modifier (multi-select)."""
+    held = [parse_key(k) for k in hold.split("+") if k.strip()]
+    with _kb.pressed(*held):
+        for x, y in points:
+            click(x, y, button)
 
 
-def scroll(x: int, y: int, clicks: int = 3, direction: str = "down"):
-    """Scroll at position. direction: 'up' | 'down' | 'left' | 'right'."""
-    pyautogui.moveTo(x, y)
-    if direction in ("up", "down"):
-        amount = clicks if direction == "up" else -clicks
-        pyautogui.scroll(amount)
-    elif direction in ("left", "right"):
-        amount = clicks if direction == "right" else -clicks
-        pyautogui.hscroll(amount)
-    logger.info("Scroll %s x%d @ (%d, %d)", direction, clicks, x, y)
+def drag(x1: int, y1: int, x2: int, y2: int, steps: int = 12):
+    """Press at the start, move through intermediate points, release at the end."""
+    move_mouse(x1, y1)
+    _mouse.press(Button.left)
+    try:
+        for i in range(1, steps + 1):
+            move_mouse(x1 + (x2 - x1) * i // steps, y1 + (y2 - y1) * i // steps)
+    finally:
+        _mouse.release(Button.left)
+
+
+def scroll(x: int, y: int, clicks: int = 5, direction: str = "down"):
+    dx, dy = {"up": (0, 1), "down": (0, -1), "left": (-1, 0), "right": (1, 0)}[direction]
+    move_mouse(x, y)
+    _mouse.scroll(dx * clicks, dy * clicks)
 
 
 # ──────────────────────────────────────────────────────────────
-# KEYBOARD ACTIONS
+# KEYBOARD
 # ──────────────────────────────────────────────────────────────
 
-def type_text(text: str, interval: float = 0.02):
-    """Type text character by character (works in any focused field)."""
-    pyautogui.typewrite(text, interval=interval)
-    logger.info("Typed: %s…", text[:40])
+_ALIASES = {
+    "control": "ctrl", "return": "enter", "escape": "esc", "del": "delete", "option": "alt",
+    "win": "cmd", "windows": "cmd", "super": "cmd", "meta": "cmd", "command": "cmd",
+    "pageup": "page_up", "pagedown": "page_down", "pgup": "page_up", "pgdn": "page_down",
+    "arrowup": "up", "arrowdown": "down", "arrowleft": "left", "arrowright": "right",
+    "printscreen": "print_screen", "capslock": "caps_lock", "plus": "+",
+}
 
 
-def type_text_raw(text: str):
-    """
-    Type text using pynput (handles unicode, special chars, UTF-8).
-    Slower but more compatible.
-    """
-    _kb.type(text)
-    logger.info("Typed (raw): %s…", text[:40])
+def parse_key(name: str):
+    name = name.strip()
+    lowered = name.lower().replace(" ", "")
+    lowered = _ALIASES.get(lowered, lowered)
+    if lowered in Key.__members__:
+        return Key[lowered]
+    if len(lowered) == 1:
+        return KeyCode.from_char(lowered)
+    raise ValueError(f"unknown key '{name}'")
 
 
-def press_key(key: str):
-    """Press a single key by name (e.g. 'enter', 'tab', 'escape', 'f5')."""
-    pyautogui.press(key)
-    logger.info("Key: %s", key)
+def type_text(text: str):
+    """Type any Unicode text, a few characters at a time so Stop stays responsive."""
+    for start in range(0, len(text), 40):
+        check_failsafe()
+        _kb.type(text[start:start + 40])
+    time.sleep(ACTION_PAUSE)
 
 
 def hotkey(*keys: str):
-    """Press a key combination (e.g. hotkey('ctrl', 'c'))."""
-    pyautogui.hotkey(*keys)
-    logger.info("Hotkey: %s", "+".join(keys))
+    """Press keys together, e.g. hotkey('ctrl', 'c')."""
+    check_failsafe()
+    parsed = [parse_key(k) for k in keys]
+    with _kb.pressed(*parsed[:-1]):
+        _kb.tap(parsed[-1])
+    time.sleep(ACTION_PAUSE)
 
 
-def hold_and_press(hold: str, press: str):
-    """Hold one key while pressing another."""
-    with _kb.pressed(getattr(Key, hold, hold)):
-        press_key(press)
+def press_key(key: str, times: int = 1):
+    for _ in range(times):
+        hotkey(key)
 
 
 # ──────────────────────────────────────────────────────────────
 # CLIPBOARD
 # ──────────────────────────────────────────────────────────────
 
-def copy_selection() -> str:
-    """Select all + copy and return clipboard contents."""
-    hotkey("ctrl", "a")
-    time.sleep(0.1)
-    hotkey("ctrl", "c")
-    time.sleep(0.2)
-    return get_clipboard()
-
-
 def get_clipboard() -> str:
-    import subprocess
-    if platform.system() == "Darwin":
-        result = subprocess.run(["pbpaste"], capture_output=True, text=True)
-        return result.stdout
-    try:
-        import pyperclip
-        return pyperclip.paste()
-    except Exception:
-        return ""
+    import pyperclip
+    return pyperclip.paste()
 
 
 def set_clipboard(text: str):
-    import subprocess
-    if platform.system() == "Darwin":
-        subprocess.run(["pbcopy"], input=text.encode())
-        return
-    try:
-        import pyperclip
-        pyperclip.copy(text)
-    except Exception:
-        pass
-
-
-def paste_text(text: str):
-    """Put text into clipboard then paste it — faster than typewrite for long text."""
-    set_clipboard(text)
-    time.sleep(0.1)
-    hotkey("ctrl", "v")
-    logger.info("Pasted %d chars", len(text))
+    import pyperclip
+    pyperclip.copy(text)
 
 
 # ──────────────────────────────────────────────────────────────
-# CURSOR TRACKING (pynput listener)
+# CURSOR TRACKING
 # ──────────────────────────────────────────────────────────────
 
 class CursorTracker:
-    """Lightweight listener that tracks the real mouse position."""
+    """Tracks the real mouse position in the background."""
 
     def __init__(self):
-        self.x: int = 0
-        self.y: int = 0
+        self.position: Tuple[int, int] = get_mouse_position()
         self._listener: Optional[pynput_mouse.Listener] = None
 
     def start(self):
@@ -182,27 +174,5 @@ class CursorTracker:
         if self._listener:
             self._listener.stop()
 
-    def _on_move(self, x, y):
-        self.x = x
-        self.y = y
-
-    @property
-    def position(self) -> Tuple[int, int]:
-        return (self.x, self.y)
-
-
-# ──────────────────────────────────────────────────────────────
-# SCREENSHOT VERIFICATION
-# ──────────────────────────────────────────────────────────────
-
-def wait_and_verify(seconds: float = 1.0):
-    """
-    Pause briefly so the OS can respond to the last action,
-    then capture a fresh screenshot for the agent's verify step.
-    """
-    time.sleep(seconds)
-    from core.vision import capture_screenshot, analyze_screen
-    img = capture_screenshot()
-    desc = analyze_screen(img)
-    logger.info("[VERIFY] Screen state: %s…", desc[:120])
-    return desc, img
+    def _on_move(self, x, y, *_):
+        self.position = (int(x), int(y))

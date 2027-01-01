@@ -13,7 +13,6 @@ from core.vision import (
     analyze_screen,
     read_text_on_screen,
     find_element,
-    image_to_base64,
     save_screenshot,
 )
 

@@ -8,9 +8,9 @@ Handles:
   - Continuous microphone listener thread
 """
 
-import io
 import os
 import queue
+import re
 import threading
 import time
 import logging
@@ -22,11 +22,11 @@ import sounddevice as sd
 
 from config import (
     STT_MODEL,
-    TTS_ENGINE,
     ELEVENLABS_API_KEY,
     ELEVENLABS_VOICE_ID,
     TTS_RATE,
     WAKE_WORD,
+    settings,
 )
 
 logger = logging.getLogger(__name__)
@@ -49,35 +49,56 @@ def _init_pyttsx3():
 
 
 _pyttsx3_engine = None
-_pyttsx3_lock = threading.Lock()
+_speech: queue.Queue = queue.Queue()
+_speaker: Optional[threading.Thread] = None
+_speaker_lock = threading.Lock()
+
+
+def _speaker_loop():
+    while True:
+        text, finished = _speech.get()
+        try:
+            _speak_now(text)
+        except Exception as exc:
+            logger.error("Speech failed: %s", exc)
+        finally:
+            finished.set()
+
+
+def speak_async(text: str) -> threading.Event:
+    """Speak on the one speech thread (pyttsx3 is not thread-safe) and return at once."""
+    global _speaker
+    finished = threading.Event()
+    if not text.strip():
+        finished.set()
+        return finished
+    with _speaker_lock:
+        if _speaker is None:
+            _speaker = threading.Thread(target=_speaker_loop, daemon=True)
+            _speaker.start()
+    _speech.put((text, finished))
+    return finished
 
 
 def speak(text: str):
-    """
-    Convert text to speech using the configured TTS engine.
-    Blocks until speech is finished.
-    """
-    if not text.strip():
-        return
-    logger.info("[IRIS TTS] %s", text)
+    """Speak and wait until finished."""
+    speak_async(text).wait()
 
-    engine = TTS_ENGINE.lower()
+
+def _speak_now(text: str):
+    engine = settings.tts_engine.lower()
 
     if engine == "pyttsx3":
-        global _pyttsx3_engine
-        with _pyttsx3_lock:
-            if _pyttsx3_engine is None:
-                _pyttsx3_engine = _init_pyttsx3()
-            _pyttsx3_engine.say(text)
-            _pyttsx3_engine.runAndWait()
+        _speak_pyttsx3_fallback(text)
 
     elif engine == "elevenlabs" and ELEVENLABS_API_KEY:
         try:
-            from elevenlabs import generate, play
-            audio = generate(
+            from elevenlabs import play
+            from elevenlabs.client import ElevenLabs
+            audio = ElevenLabs(api_key=ELEVENLABS_API_KEY).text_to_speech.convert(
+                voice_id=ELEVENLABS_VOICE_ID,
+                model_id="eleven_flash_v2_5",
                 text=text,
-                voice=ELEVENLABS_VOICE_ID,
-                api_key=ELEVENLABS_API_KEY,
             )
             play(audio)
         except Exception as exc:
@@ -108,11 +129,10 @@ def speak(text: str):
 
 def _speak_pyttsx3_fallback(text: str):
     global _pyttsx3_engine
-    with _pyttsx3_lock:
-        if _pyttsx3_engine is None:
-            _pyttsx3_engine = _init_pyttsx3()
-        _pyttsx3_engine.say(text)
-        _pyttsx3_engine.runAndWait()
+    if _pyttsx3_engine is None:
+        _pyttsx3_engine = _init_pyttsx3()
+    _pyttsx3_engine.say(text)
+    _pyttsx3_engine.runAndWait()
 
 
 # ──────────────────────────────────────────────────────────────
@@ -145,21 +165,14 @@ def transcribe_audio(audio_data: np.ndarray, sample_rate: int = 16000) -> str:
     Transcribe a numpy audio array using faster-whisper.
     Returns the transcribed string (may be empty).
     """
+    if audio_data.size == 0:
+        return ""
     model = _get_whisper()
     if model is None:
         return ""
 
-    # Save to a temp WAV file (faster-whisper accepts file paths)
-    import soundfile as sf
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-        tmp_path = f.name
-    try:
-        sf.write(tmp_path, audio_data, sample_rate)
-        segments, _ = model.transcribe(tmp_path, beam_size=5)
-        text = " ".join(s.text.strip() for s in segments)
-        return text.strip()
-    finally:
-        os.unlink(tmp_path)
+    segments, _ = model.transcribe(audio_data, beam_size=1, vad_filter=True)
+    return " ".join(segment.text.strip() for segment in segments).strip()
 
 
 def record_until_silence(
@@ -170,11 +183,12 @@ def record_until_silence(
 ) -> np.ndarray:
     """
     Record microphone audio until silence is detected.
-    Returns a numpy float32 array.
+    Returns a numpy float32 array, empty if nobody spoke.
     """
     chunk_size = int(sample_rate * 0.1)  # 100ms chunks
     frames = []
     silent_chunks = 0
+    heard = False
     max_silent = int(silence_duration / 0.1)
 
     logger.debug("Recording...")
@@ -190,8 +204,11 @@ def record_until_silence(
                     break
             else:
                 silent_chunks = 0
+                heard = True
             elapsed += 0.1
 
+    if not heard:
+        return np.zeros(0, dtype=np.float32)
     audio = np.concatenate(frames, axis=0).flatten()
     return audio
 
@@ -205,6 +222,13 @@ def listen_once() -> str:
 # ──────────────────────────────────────────────────────────────
 # WAKE WORD LISTENER
 # ──────────────────────────────────────────────────────────────
+
+def extract_command(text: str, wake_word: str = WAKE_WORD) -> Optional[str]:
+    """Text after the wake word, or None. Tolerates "Hey, Iris!" punctuation."""
+    pattern = r"\W+".join(map(re.escape, wake_word.split()))
+    match = re.search(rf"\b{pattern}\b[\W_]*", text, re.IGNORECASE)
+    return text[match.end():].strip() if match else None
+
 
 class VoiceListener:
     """
@@ -248,16 +272,13 @@ class VoiceListener:
                     silence_duration=0.8,   # shorter for wake-word phase
                     max_duration=8.0,
                 )
-                text = transcribe_audio(audio).lower()
+                text = transcribe_audio(audio)
 
                 if not text:
                     continue
 
-                logger.debug("Heard: %s", text)
-
-                if self.wake_word in text:
-                    # Strip the wake word and pass only the command
-                    command = text.replace(self.wake_word, "").strip()
+                command = extract_command(text, self.wake_word)
+                if command is not None:
 
                     if not command:
                         speak("Yes? I'm listening.")
@@ -265,7 +286,6 @@ class VoiceListener:
                         command = transcribe_audio(audio2)
 
                     if command:
-                        logger.info("[WAKE] Command: %s", command)
                         self.on_command(command)
 
             except Exception as exc:

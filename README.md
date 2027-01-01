@@ -2,7 +2,7 @@
 
 > **Intelligent Real-time Interactive System** — a local Python desktop assistant that helps you understand, remember, and operate your screen.
 
-[![Python syntax check](https://github.com/vincenzo-afk/IRIS/actions/workflows/ci.yml/badge.svg)](https://github.com/vincenzo-afk/IRIS/actions/workflows/ci.yml)
+[![Python checks](https://github.com/vincenzo-afk/IRIS/actions/workflows/ci.yml/badge.svg)](https://github.com/vincenzo-afk/IRIS/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/python-3.x-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Repository](https://img.shields.io/badge/GitHub-vincenzo--afk%2FIRIS-181717?logo=github)](https://github.com/vincenzo-afk/IRIS)
 
@@ -29,98 +29,51 @@
 
 ## <a name="about-the-project"></a>About the Project
 
-IRIS is an early-stage desktop assistant for local, interactive computer use. It combines screen capture, Gemini-powered visual understanding, typed and spoken interaction, Mem0-backed memory, a cursor-following teaching overlay, and optional mouse-and-keyboard automation.
+IRIS is a desktop assistant that sees your screen, answers questions about it, and can operate the mouse and keyboard for you. It works with almost any AI provider, hosted or local.
 
-The application is organized around five user-facing modes. `WATCH` continuously describes the current screen, `CHAT` answers text prompts with optional screen and memory context, `TEACH` explains the interface beneath the cursor, `DO` runs a bounded Gemini function-calling task loop, and `VOICE` listens for the configured wake phrase before routing commands to chat or task execution.
-
-IRIS can access the screen, microphone, clipboard, keyboard, mouse, and selected web content when the relevant mode is active. Treat it as a privileged desktop application: run it only on a machine and account where those permissions are appropriate, and monitor action-heavy tasks.
+- **Any provider.** Gemini, OpenAI, Anthropic, OpenRouter, Groq, Mistral, xAI, Together, Ollama, LM Studio, or any OpenAI-compatible URL. The model must support images and tool calling.
+- **Several tasks at once.** Questions, searches and page reads run side by side. Tasks that need the mouse and keyboard take turns, because there is only one of each.
+- **Batched actions.** The model can click many points, type and press keys in a single turn instead of one model call per click.
+- **Live detail.** Every action, its result, the elapsed time and the step count are visible, and every task can be stopped.
+- **Approvals.** IRIS asks before consequential actions, or before every action if you prefer.
 
 ### Project showcase
 
-The repository includes an editable HyperFrames composition and its rendered MP4 overview. The video is intentionally stored with its HTML source so the timing, typography, layout, and project messaging can be revised without rebuilding the application itself.
+The video predates the desktop app and shows the earlier command-line version.
 
 <video src="video/renders/iris-overview.mp4" controls muted playsinline width="100%">
   <a href="video/renders/iris-overview.mp4">Download the IRIS showcase video</a>
 </video>
 
-### Architecture overview
+### How a task runs
 
 ```mermaid
-flowchart TD
-    CLI[main.py mode selector] --> MODES{Operational mode}
-    MODES --> WATCH[ScreenWatcher]
-    MODES --> CHAT[Text chat]
-    MODES --> TEACH[TeachMode + Tkinter overlay]
-    MODES --> DO[IRISAgent]
-    MODES --> VOICE[VoiceListener]
-
-    WATCH --> VISION[core/vision.py]
-    CHAT --> AGENT[core/agent.py chat]
-    DO --> AGENT
-    VOICE --> STT[faster-whisper STT]
-    VOICE --> AGENT
-    TEACH --> VISION
-
-    VISION --> GEMINI[Google Gemini API]
-    AGENT --> GEMINI
-    AGENT --> AUTOMATION[core/automation.py]
-    AGENT --> WEB[tools/web_tools.py]
-    AGENT --> TASKS[data/tasks.json]
-    AGENT --> MEMORY[core/memory.py]
-    MEMORY --> MEM0[Mem0 local/Qdrant or cloud]
-    VOICE --> TTS[pyttsx3 / ElevenLabs / gTTS]
+flowchart LR
+    ASK[Request] --> SHOT[Screenshot]
+    SHOT --> MODEL[AI model]
+    MODEL -->|answer| DONE[Streamed reply]
+    MODEL -->|one or more actions| ACT[Run the whole batch]
+    ACT --> WAIT[Wait until the screen settles]
+    WAIT --> SHOT
 ```
 
-At the center of `DO` mode is an observe–act–verify loop. IRIS gathers current screen and memory context, sends a goal and tool declarations to Gemini, executes a returned action, optionally captures a verification screenshot, and repeats until the task completes or the configured maximum number of steps is reached.
+The model looks at the screenshot directly, so each step needs one model call. IRIS continues as soon as the screen stops changing rather than sleeping for a fixed time.
 
 ---
 
 ## <a name="tech-stack"></a>Tech Stack
 
-| Area | Technologies verified in this repository |
+| Area | Technology |
 |---|---|
-| Runtime | Python 3, standard-library threading, logging, argparse, and filesystem APIs |
-| Multimodal AI | `google-generativeai`; model names are defined in `config.py` |
-| Screen understanding | `mss`, Pillow, Gemini vision prompts, JPEG and Base64 encoding |
-| Computer interaction | `pyautogui`, `pynput`, clipboard helpers, and platform-specific process/window helpers |
-| Speech-to-text | `faster-whisper`, `sounddevice`, `soundfile`, and NumPy |
-| Text-to-speech | `pyttsx3` by default, with optional ElevenLabs and gTTS branches |
-| Memory | `mem0ai`, local Qdrant configuration, or Mem0 Cloud |
-| Web access | `duckduckgo-search`, `requests`, and BeautifulSoup |
-| Desktop overlay | Tkinter and `pynput` cursor tracking |
-| Local persistence | JSON task storage at `data/tasks.json` |
-| Showcase video | HyperFrames `^0.8.16`, GSAP `^3.15.0`, Node.js 22+, and FFmpeg |
-| CI | GitHub Actions syntax check using `actions/checkout@v4` and `actions/setup-python@v5` |
-
-The Python dependency specifications are maintained in [`requirements.txt`](requirements.txt). Most dependencies use minimum versions; `opencv-python-headless` and `av` are pinned. The video subproject has its own [`package-lock.json`](video/package-lock.json) for reproducible JavaScript dependency resolution.
-
-<details>
-<summary>Python dependency specification</summary>
-
-```text
-google-generativeai>=0.8.0
-mem0ai>=0.1.0
-pyautogui>=0.9.54
-pynput>=1.7.6
-mss>=9.0.1
-Pillow>=10.0.0
-faster-whisper>=1.0.0
-elevenlabs>=1.0.0
-pyttsx3>=2.90
-opencv-python-headless==4.8.1.78
-sounddevice>=0.4.6
-soundfile>=0.12.1
-numpy>=1.24.0
-python-dotenv>=1.0.0
-pyperclip>=1.8.2
-gTTS>=2.5.0
-pygame>=2.5.0
-av==13.1.0
-duckduckgo-search>=6.0.0
-beautifulsoup4>=4.12.0
-requests>=2.30.0
-```
-</details>
+| Desktop app | CustomTkinter |
+| AI access | `httpx` streaming client for OpenAI-style `/chat/completions` |
+| Screen | `mss`, Pillow |
+| Mouse, keyboard, hotkeys | `pynput` |
+| Speech | `faster-whisper`, `sounddevice`, `pyttsx3`; optional ElevenLabs and gTTS |
+| Memory | SQLite full-text search; optional Mem0 Cloud |
+| Web | `ddgs`, `httpx`, BeautifulSoup |
+| Key storage | `keyring` (system keychain) |
+| Tests | `pytest` against a local fake provider |
 
 ---
 
@@ -128,120 +81,72 @@ requests>=2.30.0
 
 ### Prerequisites
 
-You need Python 3 available as `python3`, a working desktop session, and permissions for the capabilities you intend to use. Voice modes need an accessible microphone and audio output. Screen and computer-control modes need a desktop environment where `mss`, `PIL.ImageGrab`, `pyautogui`, and `pynput` can operate.
+You need Python 3 available as `python3`, a working desktop session, and permissions for the capabilities you intend to use. Voice modes need an accessible microphone and audio output. Screen and computer-control modes need a desktop environment where `mss` and `pynput` can operate.
 
-A Gemini API key is required for screen, chat, agent, and memory flows. Mem0 Cloud and ElevenLabs keys are optional in the current configuration. Local memory mode expects a Qdrant service at `localhost:6333` when the local Mem0 client is successfully initialized.
+You also need an API key for one AI provider, or a local server such as Ollama or LM Studio with a model that supports images and tool calling.
 
 ### Installation
+
+Windows:
+
+```powershell
+git clone https://github.com/vincenzo-afk/IRIS.git
+cd IRIS
+powershell -ExecutionPolicy Bypass -File setup.ps1
+.\venv\Scripts\python.exe main.py
+```
+
+macOS or Linux:
 
 ```bash
 git clone https://github.com/vincenzo-afk/IRIS.git
 cd IRIS
 bash setup.sh
 source venv/bin/activate
-```
-
-The setup script checks for `python3`, creates `venv/` if needed, upgrades `pip`, installs [`requirements.txt`](requirements.txt), and creates `.env` from [`.env.example`](.env.example) when it does not already exist.
-
-Edit `.env` and provide a Gemini key:
-
-```bash
-$EDITOR .env
-```
-
-Then launch the interactive selector:
-
-```bash
 python main.py
 ```
 
+On first launch, open **Settings**, choose a provider, paste its API key, and press **Test connection**. Keys go to your system keychain. You can use environment variables or `.env` instead; see [`.env.example`](.env.example).
+
 ### Configuration
 
-The following environment variables are read by `config.py`:
+All other options are in the Settings page and saved to `data/settings.json`. The ones that matter most for speed:
 
-| Variable | Required | Default | Purpose |
-|---|---:|---|---|
-| `GEMINI_API_KEY` | Yes for AI-backed modes | `YOUR_GEMINI_API_KEY_HERE` | Gemini credential for vision, chat, agent, and local-memory model calls |
-| `MEM0_API_KEY` | No | Empty | Mem0 Cloud credential; `MEMORY_LOCAL` must also be changed to `False` to select the cloud path |
-| `ELEVENLABS_API_KEY` | No | Empty | Credential for the optional ElevenLabs text-to-speech branch |
-| `IRIS_USER_ID` | No | `iris_user_01` | Mem0 user namespace |
-| `IRIS_USER_NAME` | No | `User` | Name included in assistant prompts |
-
-```dotenv
-GEMINI_API_KEY=your_gemini_api_key_here
-MEM0_API_KEY=
-ELEVENLABS_API_KEY=
-IRIS_USER_ID=iris_user_01
-IRIS_USER_NAME=YourName
-```
-
-Other runtime settings are constants in [`config.py`](config.py). They include the Gemini model names, a two-second screen-capture interval, JPEG quality, the `base` Whisper model, `pyttsx3` text-to-speech, the `hey iris` wake phrase, a top-five memory context, local-memory selection, overlay appearance, a 20-step maximum agent loop, and screenshot verification after actions.
-
-`.env`, logs, screenshots, audio files, bytecode, virtual environments, build artifacts, and the runtime `data/` task store are excluded by [`.gitignore`](.gitignore). Never commit API keys or personal screen, audio, clipboard, or task data.
+| Setting | Effect |
+|---|---|
+| Model | The largest factor. Pick a small, fast model with image support. |
+| Thinking | Lower is faster. |
+| Screenshot width | Smaller uploads and processes faster, but small text is harder to read. |
+| Click coordinates | If clicks land in the wrong place with your model, switch between `normalized` and `pixels`. |
 
 ---
 
 ## <a name="usage"></a>Usage
 
-The `--mode` argument accepts `watch`, `chat`, `teach`, `do`, or `voice`. In `do` mode, `--task` supplies the natural-language goal; without it, IRIS prompts for a task interactively.
-
-### Watch mode
-
-Captures the complete desktop at the configured interval, sends the image to Gemini for a description, and prints a live context line.
-
 ```bash
-python main.py --mode watch
+python main.py                                    # desktop app
+python main.py --mode do --task "Open Notepad"    # one task from the terminal
+python main.py --mode chat                        # terminal chat, cannot control the computer
+python main.py --mode voice                       # say "Hey IRIS, ..."
+python main.py --mode teach                       # explains what the cursor rests on
+python main.py --mode watch                       # describes the screen when it changes
 ```
 
-### Chat mode
-
-Reads text from the terminal and adds relevant memory plus optional current-screen context to each prompt. Enter `quit`, `exit`, or `bye` to leave the loop.
-
-```bash
-python main.py --mode chat
-```
-
-### Teach mode
-
-Starts a topmost cursor-following Tkinter widget. When the cursor remains over an area for the configured debounce interval, IRIS captures that region and asks Gemini for a concise explanation.
-
-```bash
-python main.py --mode teach
-```
-
-### Autonomous task mode
-
-Runs the Gemini function-calling agent with mouse, keyboard, application, clipboard, web, screenshot, and task tools. The loop is bounded by `MAX_AGENT_STEPS` and can capture a fresh verification screenshot after every action.
-
-```bash
-python main.py --mode do --task "Open a terminal and type a short greeting"
-```
-
-Use narrowly scoped goals and monitor the desktop while this mode runs.
-
-### Voice mode
-
-Starts the screen watcher, agent, overlay, and microphone listener. The listener uses CPU-based Whisper inference with `int8` computation, detects the configured `hey iris` wake phrase, and routes task-like commands to the autonomous agent or other commands to chat.
-
-```bash
-python main.py --mode voice
-```
+| Shortcut | Action |
+|---|---|
+| Ctrl+Alt+Space | Quick bar, from any app |
+| Ctrl+Alt+X | Stop everything |
+| Mouse to the top-left corner | Stop the task using the mouse |
 
 ### Agent tools
 
-The function declarations in [`core/agent.py`](core/agent.py) expose these tool groups:
-
-| Tool group | Functions |
+| Group | Tools |
 |---|---|
-| Mouse | `move_mouse`, `click`, `double_click`, `right_click`, `drag`, `scroll` |
-| Keyboard and clipboard | `type_text`, `press_key`, `hotkey`, `get_clipboard` |
-| Vision | `take_screenshot` |
-| Applications | `open_app` |
-| Web | `web_search`, `scrape_url` |
-| Tasks | `add_task`, `list_tasks`, `mark_task_done` |
-| Completion | `task_complete` |
-
-The web helpers use DuckDuckGo search results and fetch page text with `requests` and BeautifulSoup. They are internal Python helpers; IRIS does not expose a public HTTP API.
+| Mouse | `click` (single, double, triple), `click_many`, `drag`, `move_mouse`, `scroll` |
+| Keyboard | `type_text`, `press_key`, `hotkey`, `get_clipboard` |
+| Apps and web | `open_app`, `open_url`, `web_search`, `scrape_url` |
+| To-do list | `add_task`, `list_tasks`, `mark_task_done` |
+| Flow | `wait`, `confirm_action` |
 
 ### Rebuild the showcase video
 
@@ -261,16 +166,7 @@ The generated MP4 is stored at [`video/renders/iris-overview.mp4`](video/renders
 
 ## <a name="api-reference"></a>API Reference
 
-IRIS is a local desktop application rather than a web server or REST API. No route definitions, OpenAPI document, database schema, or public HTTP endpoints are present in the repository.
-
-Its external service integrations are configuration-driven:
-
-| Service | Repository integration |
-|---|---|
-| Google Gemini | Screen descriptions, OCR-like screen text extraction, element location, chat, and function-calling agent responses |
-| Mem0 | Persistent memory through local Qdrant configuration or Mem0 Cloud |
-| DuckDuckGo Search | Search results used by the internal web tool |
-| ElevenLabs | Optional text-to-speech branch |
+IRIS is a local application and exposes no HTTP API. It sends screenshots and text to the AI provider you choose, search queries to the search engines used by `ddgs`, and optionally data to Mem0 or ElevenLabs.
 
 ---
 
@@ -284,16 +180,22 @@ IRIS/
 ├── README.md                    # Project documentation and showcase embed
 ├── CONTRIBUTING.md              # Setup, validation, and pull-request guidance
 ├── SECURITY.md                  # Security and vulnerability-reporting guidance
-├── config.py                    # Models, keys, runtime settings, and paths
-├── main.py                      # CLI entry point and mode orchestration
-├── requirements.txt             # Python dependency specifications
-├── setup.sh                     # Virtual-environment and dependency setup
+├── config.py                    # Constants and saved user settings
+├── main.py                      # Entry point and terminal modes
+├── requirements.txt             # Python dependencies
+├── setup.ps1 / setup.sh         # Setup for Windows / macOS and Linux
 ├── core/
-│   ├── agent.py                 # Gemini tool schema and autonomous loop
-│   ├── automation.py            # Mouse, keyboard, clipboard, and cursor helpers
-│   ├── memory.py                # Mem0 memory adapter
-│   ├── vision.py                # Screen capture and Gemini vision operations
-│   └── voice.py                 # Speech-to-text, text-to-speech, and wake-word listener
+│   ├── agent.py                 # Tools and the see-act loop
+│   ├── tasks.py                 # Runs several tasks at once
+│   ├── llm.py                   # Provider list and streaming client
+│   ├── vision.py                # Capture, coordinates, settle detection
+│   ├── automation.py            # Mouse, keyboard and clipboard
+│   ├── memory.py                # Local memory store
+│   └── voice.py                 # Speech in and out
+├── ui/
+│   ├── app.py                   # Main window, quick bar, status strip
+│   └── settings_page.py         # Settings
+├── tests/                       # Automated tests
 ├── overlay/
 │   ├── cursor_widget.py         # Cursor-following Tkinter widget
 │   └── teach_mode.py            # Hover-to-explain behavior
@@ -316,43 +218,24 @@ Runtime directories such as `venv/`, `logs/`, `screenshots/`, and `data/` are cr
 
 ## <a name="features--roadmap"></a>Features & Roadmap
 
-### Implemented
+### Known limitations
 
-| Feature | Evidence |
-|---|---|
-| Screen capture and description | `core/vision.py` uses `mss` with a Pillow fallback and sends descriptions to Gemini |
-| Screen text extraction | `read_text_on_screen()` sends a screenshot to Gemini with an extraction prompt |
-| Natural-language element location | `find_element()` asks Gemini for an approximate position or `NOT FOUND` |
-| Background screen watching | `ScreenWatcher` captures and caches descriptions at the configured interval |
-| Text chat | `chat()` injects memory and optional current-screen context without tool calling |
-| Autonomous computer control | `IRISAgent` dispatches mouse, keyboard, app, clipboard, web, and task tools |
-| Voice input | `faster-whisper` transcribes microphone recordings using CPU `int8` inference |
-| Voice output | `pyttsx3` is the default, with ElevenLabs and gTTS branches |
-| Wake-word interaction | `VoiceListener` detects the configured `hey iris` phrase |
-| Cursor-following teaching overlay | `overlay/cursor_widget.py` and `overlay/teach_mode.py` provide a Tkinter overlay |
-| Persistent memory | `core/memory.py` supports local Qdrant-backed and Mem0 Cloud configuration |
-| Lightweight task persistence | `tools/task_tools.py` stores pending tasks in `data/tasks.json` |
-| Editable project showcase | `video/index.html` is validated and rendered into the README-linked MP4 |
-
-### Known limitations and next steps
-
-IRIS is not currently packaged as a release, installer, container, service, or public API. The repository has no automated end-to-end test suite, dependency lockfile for Python, published license, or release workflow. Platform permissions, audio drivers, available applications, API quotas, model availability, and third-party package compatibility can affect runtime behavior.
-
-Potential future work should be treated as project decisions rather than promises: add focused unit and integration tests, document platform-specific permissions, choose a packaging and licensing strategy, lock Python dependencies, and make high-impact computer-control actions more explicitly reviewable before execution.
-
-There is no changelog or published release history yet.
+- In the default approval mode, IRIS relies on the AI model to recognise a consequential action. Choose **Ask before: every action** for a guarantee.
+- It works from screenshots, not a live video feed.
+- Control of the mouse and keyboard is shared with you: using them during a task can disrupt it.
+- Hiding IRIS's own status strip from screenshots works on Windows 10 2004 and later only.
+- Linux on Wayland restricts global hotkeys, input and capture.
 
 ---
 
 ## <a name="testing"></a>Testing
 
-The repository currently has no automated application test suite. The available validation command compiles the Python source without importing third-party packages:
-
 ```bash
-python -m compileall -q core overlay tools main.py config.py
+pip install pytest
+python -m pytest
 ```
 
-The GitHub Actions workflow named **Python syntax check** runs this same command for pushes and pull requests targeting `main`. It uses Python `3.x` with read-only repository permissions.
+The tests use a local fake provider and never touch the real mouse, keyboard or network. GitHub Actions runs them on pushes and pull requests to `main`.
 
 For the showcase video, the validated local checks are:
 
@@ -398,7 +281,7 @@ This repository does not currently contain a `LICENSE` file. Until the owner add
 
 ## <a name="acknowledgments"></a>Acknowledgments
 
-IRIS is maintained by [vincenzo-afk](https://github.com/vincenzo-afk). The implementation uses Google Generative AI, Mem0, Pillow, mss, pyautogui, pynput, faster-whisper, Tkinter, DuckDuckGo Search, Requests, BeautifulSoup, and related Python packages listed in [`requirements.txt`](requirements.txt).
+IRIS is maintained by [vincenzo-afk](https://github.com/vincenzo-afk). The implementation uses httpx, CustomTkinter, Pillow, mss, pynput, faster-whisper, ddgs, BeautifulSoup, and related Python packages listed in [`requirements.txt`](requirements.txt).
 
 The README showcase uses [HyperFrames](https://github.com/heygen-com/hyperframes) and [GSAP](https://gsap.com/) to keep the project video editable as HTML.
 

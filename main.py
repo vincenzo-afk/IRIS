@@ -5,7 +5,7 @@
 ╚══════════════════════════════════════════════════════════╝
 
 Usage:
-    python main.py                  → Interactive mode selector
+    python main.py                  → Desktop app
     python main.py --mode watch     → Silent screen-watching
     python main.py --mode chat      → Conversational mode
     python main.py --mode teach     → Cursor-overlay teach mode
@@ -22,16 +22,33 @@ import time
 from typing import Optional
 
 # ── Logging setup ──────────────────────────────────────────────
-os.makedirs("logs", exist_ok=True)
+from config import LOGS_DIR, settings
+
+_console = logging.StreamHandler(sys.stdout)
+_console.setLevel(logging.WARNING)      # details go to logs/iris.log
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     handlers=[
-        logging.StreamHandler(sys.stdout),
-        logging.FileHandler("logs/iris.log", encoding="utf-8"),
+        _console,
+        logging.FileHandler(os.path.join(LOGS_DIR, "iris.log"), encoding="utf-8"),
     ],
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("IRIS")
+
+
+def _confirm_in_terminal(action: str) -> bool:
+    return input(f"\n[IRIS] Allow this? {action} [y/N] ").strip().lower() in ("y", "yes")
+
+
+def _confirm_by_voice(action: str) -> bool:
+    from core.voice import listen_once, speak
+    speak(f"Should I do this? {action}. Say yes or no.")
+    words = listen_once().lower().replace(",", " ").replace(".", " ").split()
+    return "yes" in words and "no" not in words
 
 
 class IRIS:
@@ -73,9 +90,9 @@ class IRIS:
         self.teach_mode.start()
         logger.info("Teach mode online")
 
-    def _init_agent(self):
+    def _init_agent(self, control=True, on_confirm=None):
         from core.agent import IRISAgent
-        self.agent = IRISAgent(screen_watcher=self.screen_watcher)
+        self.agent = IRISAgent(control=control, on_confirm=on_confirm)
         logger.info("Agent brain online")
 
     def _init_voice(self, on_command):
@@ -96,20 +113,18 @@ class IRIS:
 
         try:
             while not self._shutdown_event.is_set():
-                if self.screen_watcher:
-                    ctx = self.screen_watcher.get_context()
-                    print(f"\r[SCREEN] {ctx[:100]:<100}", end="", flush=True)
-                time.sleep(5)
+                ctx = " ".join(self.screen_watcher.latest_description.split())
+                print(f"\r[SCREEN] {ctx[:100]:<100}", end="", flush=True)
+                time.sleep(1)
         except KeyboardInterrupt:
             pass
 
     def run_chat_mode(self):
         """Text-based conversational chat with memory and screen awareness."""
-        from core.agent import chat
-        from core.voice import speak
+        from core.llm import LLMError
 
         logger.info("=== IRIS: CHAT MODE ===")
-        self._init_screen_watcher()
+        self._init_agent(control=False)
 
         print("\n╔════════════════════════════════╗")
         print("║     IRIS — CHAT MODE           ║")
@@ -123,24 +138,25 @@ class IRIS:
                 break
 
             if user_input.lower() in ("quit", "exit", "bye"):
-                speak("Goodbye!")
                 break
 
             if not user_input:
                 continue
 
-            screen_ctx = ""
-            if self.screen_watcher:
-                screen_ctx = self.screen_watcher.latest_description
-
-            response = chat(user_input, screen_context=screen_ctx)
-            print(f"\nIRIS: {response}\n")
-            speak(response)
+            print("\nIRIS: ", end="", flush=True)
+            try:
+                response = self.agent.run(
+                    user_input, on_text=lambda text: print(text, end="", flush=True))
+            except LLMError as exc:
+                print(exc, "\n")
+                continue
+            print("\n")
+            if settings.speak_replies:
+                from core.voice import speak_async
+                speak_async(response)
 
     def run_teach_mode(self):
         """Overlay explains whatever the cursor hovers over."""
-        from core.voice import speak
-
         logger.info("=== IRIS: TEACH MODE ===")
         self._init_overlay()
         self._init_teach()
@@ -148,7 +164,6 @@ class IRIS:
         print("\n[IRIS] TEACH MODE active.")
         print("[IRIS] Hover your cursor over any UI element to get an explanation.")
         print("[IRIS] Press CTRL+C to exit.\n")
-        speak("Teach mode activated. Hover over anything and I'll explain it.")
 
         try:
             self._shutdown_event.wait()
@@ -157,11 +172,10 @@ class IRIS:
 
     def run_do_mode(self, goal: Optional[str] = None):
         """Autonomous task execution mode."""
-        from core.voice import speak
+        from core.llm import Cancelled, LLMError
 
         logger.info("=== IRIS: DO MODE ===")
-        self._init_screen_watcher()
-        self._init_agent()
+        self._init_agent(on_confirm=_confirm_in_terminal)
 
         if not goal:
             print("\n[IRIS] DO MODE — What should I do for you?")
@@ -171,49 +185,43 @@ class IRIS:
             print("[IRIS] No task given. Exiting.")
             return
 
-        speak(f"Got it. I'll {goal} for you now.")
-        print(f"\n[IRIS] Executing: {goal}\n")
+        print(f"\n[IRIS] Executing: {goal}")
+        print("[IRIS] Push the mouse into the top-left corner to stop.\n")
 
-        def on_step(step, tool, result):
-            print(f"  Step {step}: {tool}() → {result[:80]}")
+        def on_step(step, action, result):
+            print(f"  Step {step}: {action} → {result[:80]}")
 
-        result = self.agent.run(goal, on_step=on_step)
-        print(f"\n[IRIS] Done: {result}\n")
-        speak(f"Task complete. {result}")
+        try:
+            result = self.agent.run(goal, on_step=on_step)
+        except (Cancelled, LLMError) as exc:
+            result = f"Stopped: {exc}"
+        print(f"\n[IRIS] {result}\n")
 
     def run_voice_mode(self):
         """Wake-word driven voice interaction."""
+        from core.llm import Cancelled, LLMError
         from core.voice import speak
 
         logger.info("=== IRIS: VOICE MODE ===")
-        self._init_screen_watcher()
-        self._init_agent()
+        self._init_agent(on_confirm=_confirm_by_voice)
         self._init_overlay()
 
         speak("IRIS voice mode activated. Say 'Hey IRIS' followed by your command.")
         print("\n[IRIS] VOICE MODE — Listening for 'Hey IRIS...'")
 
         def on_command(text: str):
-            from core.agent import chat
-
             print(f"\n[IRIS] Heard: {text}")
             if self.cursor_widget:
                 self.cursor_widget.show_message(f"🎤 {text}")
 
-            # Route: autonomous task vs conversational reply
-            task_keywords = ("open ", "click ", "go to", "type ", "search ", "download ", "write ")
-            is_task = any(text.lower().startswith(kw) for kw in task_keywords)
-
-            if is_task and self.agent:
-                speak("On it.")
-                result = self.agent.run(text)
-                speak(result)
-            else:
-                screen_ctx = self.screen_watcher.latest_description if self.screen_watcher else ""
-                response = chat(text, screen_context=screen_ctx)
-                speak(response)
-                if self.cursor_widget:
-                    self.cursor_widget.show_message(f"💬 {response[:120]}")
+            try:
+                response = self.agent.run(text)
+            except (Cancelled, LLMError) as exc:
+                response = str(exc)
+            print(f"[IRIS] {response}")
+            if self.cursor_widget:
+                self.cursor_widget.show_message(f"💬 {response[:120]}")
+            speak(response)
 
         self._init_voice(on_command)
 
@@ -262,8 +270,8 @@ def main():
     )
     parser.add_argument(
         "--mode",
-        choices=["watch", "chat", "teach", "do", "voice"],
-        default=None,
+        choices=["app", "watch", "chat", "teach", "do", "voice"],
+        default="app",
         help="Operational mode to start in",
     )
     parser.add_argument(
@@ -274,21 +282,13 @@ def main():
     )
     args = parser.parse_args()
 
+    if args.mode == "app" and args.task is None:
+        from ui.app import run_app
+        run_app()
+        return
+
     print(BANNER)
-
     iris = IRIS()
-
-    # Interactive mode selector if not specified
-    if args.mode is None:
-        print("Select mode:")
-        print("  1) watch  — Silent screen monitoring")
-        print("  2) chat   — Text conversation")
-        print("  3) teach  — Cursor explanations")
-        print("  4) do     — Autonomous task")
-        print("  5) voice  — Voice commands")
-        choice = input("\nChoice [1-5]: ").strip()
-        mode_map = {"1": "watch", "2": "chat", "3": "teach", "4": "do", "5": "voice"}
-        args.mode = mode_map.get(choice, "chat")
 
     try:
         if args.mode == "watch":
@@ -297,7 +297,7 @@ def main():
             iris.run_chat_mode()
         elif args.mode == "teach":
             iris.run_teach_mode()
-        elif args.mode == "do":
+        elif args.mode in ("do", "app"):      # --task alone means "do"
             iris.run_do_mode(goal=args.task)
         elif args.mode == "voice":
             iris.run_voice_mode()

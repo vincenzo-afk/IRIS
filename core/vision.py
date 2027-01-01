@@ -1,162 +1,184 @@
 """
 IRIS — Screen Vision Module
 ============================
-Captures the screen at regular intervals, encodes frames as base64 JPEG,
-and calls Gemini Vision to generate a natural-language description of
-what's currently on the screen.
+Fast screen capture, mapping from model coordinates back to real pixels,
+screen-settle detection, and model descriptions for WATCH / TEACH.
 """
 
 import io
-import base64
+import logging
+import os
 import threading
 import time
-import logging
-from typing import Optional, Callable
+from dataclasses import dataclass
+from typing import Callable, Optional, Tuple
 
-try:
-    import mss
-    import mss.tools
-    MSS_AVAILABLE = True
-except ImportError:
-    MSS_AVAILABLE = False
-
-from PIL import Image, ImageGrab
-import google.generativeai as genai
+import mss
+from PIL import Image, ImageChops
 
 from config import (
-    GEMINI_API_KEY,
-    GEMINI_VISION_MODEL,
     CAPTURE_INTERVAL,
-    CAPTURE_QUALITY,
-    CAPTURE_MAX_WIDTH,
-    CAPTURE_MAX_HEIGHT,
     SCREENSHOTS_DIR,
+    SETTLE_TIMEOUT,
+    settings,
 )
 
 logger = logging.getLogger(__name__)
-
-genai.configure(api_key=GEMINI_API_KEY)
+_local = threading.local()     # mss handles must stay on the thread that made them
 
 
 # ──────────────────────────────────────────────────────────────
-# LOW-LEVEL CAPTURE
+# CAPTURE
 # ──────────────────────────────────────────────────────────────
+
+@dataclass
+class Frame:
+    """A screenshot plus the desktop rectangle it came from."""
+    image: Image.Image
+    left: int
+    top: int
+    width: int
+    height: int
+    thumb: Optional[Image.Image] = None      # small copy for change detection
+
+    def to_screen(self, x: float, y: float, pixels: bool = False) -> Tuple[int, int]:
+        """
+        Map a model's point to desktop coordinates. Models answer either on a
+        0-1000 grid or (pixels=True) in pixels of the image they were sent.
+        """
+        x_range, y_range = self.image.size if pixels else (1000, 1000)
+        x = min(max(float(x) / x_range, 0), 1)
+        y = min(max(float(y) / y_range, 0), 1)
+        return (
+            self.left + min(int(x * self.width), self.width - 1),
+            self.top + min(int(y * self.height), self.height - 1),
+        )
+
+
+def _sct():
+    if not hasattr(_local, "sct"):
+        _local.sct = getattr(mss, "MSS", mss.mss)()      # renamed in mss 10.2
+    return _local.sct
+
+
+def monitor_at(x: int, y: int) -> dict:
+    """The monitor containing a desktop point (falls back to the first one)."""
+    monitors = _sct().monitors[1:] or _sct().monitors
+    for m in monitors:
+        if m["left"] <= x < m["left"] + m["width"] and m["top"] <= y < m["top"] + m["height"]:
+            return m
+    return monitors[0]
+
+
+def capture_frame(monitor: Optional[dict] = None, full_size: bool = False) -> Frame:
+    """Grab one monitor (default: all of them) as a Frame."""
+    monitor = monitor or _sct().monitors[0]
+    img = _grab(monitor)
+    return _to_frame(monitor, img, img.reduce(4), full_size)
+
+
+def _grab(monitor: dict) -> Image.Image:
+    raw = _sct().grab(monitor)
+    return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+
+
+def _to_frame(monitor: dict, img: Image.Image, thumb: Image.Image, full_size: bool = False) -> Frame:
+    if not full_size:
+        img.thumbnail((settings.image_width, settings.image_width), Image.BILINEAR, reducing_gap=2.0)
+    return Frame(img, monitor["left"], monitor["top"], monitor["width"], monitor["height"], thumb)
+
 
 def capture_screenshot() -> Image.Image:
-    """Grab the full screen and return a PIL Image."""
-    if MSS_AVAILABLE:
-        with mss.mss() as sct:
-            monitor = sct.monitors[0]   # monitor 0 = all screens combined
-            raw = sct.grab(monitor)
-            img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-    else:
-        img = ImageGrab.grab()
-
-    # Resize if oversized (reduces token cost)
-    if img.width > CAPTURE_MAX_WIDTH or img.height > CAPTURE_MAX_HEIGHT:
-        img.thumbnail((CAPTURE_MAX_WIDTH, CAPTURE_MAX_HEIGHT), Image.LANCZOS)
-
-    return img
+    return capture_frame().image
 
 
-def image_to_base64(img: Image.Image) -> str:
-    """Compress PIL Image to JPEG and return as base64 string."""
+def encode_jpeg(img: Image.Image) -> bytes:
     buffer = io.BytesIO()
-    img.save(buffer, format="JPEG", quality=CAPTURE_QUALITY)
-    return base64.b64encode(buffer.getvalue()).decode("utf-8")
+    img.save(buffer, format="JPEG", quality=settings.image_quality)
+    return buffer.getvalue()
 
 
 def save_screenshot(img: Image.Image, filename: str = "latest.jpg") -> str:
-    """Save screenshot to the screenshots directory."""
-    import os
     path = os.path.join(SCREENSHOTS_DIR, filename)
-    img.save(path, format="JPEG", quality=CAPTURE_QUALITY)
+    img.save(path, format="JPEG", quality=settings.image_quality)
     return path
 
 
 # ──────────────────────────────────────────────────────────────
-# GEMINI VISION
+# CHANGE DETECTION
 # ──────────────────────────────────────────────────────────────
 
-_vision_model = genai.GenerativeModel(GEMINI_VISION_MODEL)
+def screens_differ(a: Image.Image, b: Image.Image, tolerance: int = 24) -> bool:
+    """True if the images differ by more than noise (a blinking caret is noise)."""
+    if a.size != b.size:
+        return True
+    diff = ImageChops.difference(a, b).convert("L").point(lambda v: 255 if v > tolerance else 0)
+    changed = diff.histogram()[255]
+    return changed > a.width * a.height * 0.0005
 
 
-def analyze_screen(
-    img: Optional[Image.Image] = None,
-    context: str = "",
-) -> str:
+def wait_until_settled(
+    monitor: Optional[dict] = None,
+    before: Optional[Frame] = None,
+    timeout: float = SETTLE_TIMEOUT,
+    cancelled: Callable[[], bool] = lambda: False,
+) -> Frame:
     """
-    Send a screenshot to Gemini Vision and return a description.
-
-    Args:
-        img: PIL Image to analyze. If None, captures a fresh screenshot.
-        context: Optional extra context / user goal to guide the analysis.
-
-    Returns:
-        Natural-language description of the screen.
+    Return a frame as soon as two consecutive captures match, instead of
+    sleeping a fixed time. With `before`, first wait for the screen to change
+    from it (used after launching an app). Never waits longer than `timeout`.
     """
-    if img is None:
-        img = capture_screenshot()
+    monitor = monitor or _sct().monitors[0]
+    deadline = time.monotonic() + timeout
+    time.sleep(0.05)
+    img = _grab(monitor)
+    thumb = img.reduce(4)
+    while time.monotonic() < deadline and not cancelled():
+        time.sleep(0.03)       # the grab itself adds tens of milliseconds
+        previous, img = thumb, _grab(monitor)
+        thumb = img.reduce(4)
+        if not screens_differ(previous, thumb) and (
+                before is None or screens_differ(before.thumb, thumb)):
+            break
+    return _to_frame(monitor, img, thumb)
 
-    b64 = image_to_base64(img)
 
-    system_prompt = (
-        "You are IRIS, an AI screen reader. "
-        "Describe the current screen state in detail: "
-        "active window, visible text, UI elements, any errors or alerts, "
-        "open applications, and anything noteworthy. "
-        "Be concise but thorough."
+# ──────────────────────────────────────────────────────────────
+# DESCRIPTIONS
+# ──────────────────────────────────────────────────────────────
+
+def ask_about_image(prompt: str, img: Image.Image) -> str:
+    from core.llm import get_llm, user_message
+
+    message = get_llm().complete([user_message(prompt, encode_jpeg(img))])
+    return message["content"].strip()
+
+
+def analyze_screen(img: Optional[Image.Image] = None, context: str = "") -> str:
+    """Describe a screenshot (captures a fresh one if none is given)."""
+    prompt = (
+        "Describe the current screen in at most four sentences: active window, "
+        "key visible text, and any errors or alerts."
     )
     if context:
-        system_prompt += f"\n\nUser goal context: {context}"
-
-    response = _vision_model.generate_content(
-        [
-            system_prompt,
-            {
-                "mime_type": "image/jpeg",
-                "data": b64,
-            },
-        ]
-    )
-
-    return response.text.strip()
+        prompt += f"\n\nUser goal context: {context}"
+    return ask_about_image(prompt, img or capture_screenshot())
 
 
 def read_text_on_screen(img: Optional[Image.Image] = None) -> str:
-    """Extract all readable text from the screen (OCR-like via Gemini)."""
-    if img is None:
-        img = capture_screenshot()
-
-    b64 = image_to_base64(img)
-    response = _vision_model.generate_content(
-        [
-            "Extract ALL visible text from this screenshot verbatim. "
-            "Return only the text content, preserving layout where possible.",
-            {"mime_type": "image/jpeg", "data": b64},
-        ]
+    return ask_about_image(
+        "Extract ALL visible text from this screenshot verbatim. "
+        "Return only the text content, preserving layout where possible.",
+        img or capture_screenshot(),
     )
-    return response.text.strip()
 
 
 def find_element(description: str, img: Optional[Image.Image] = None) -> str:
-    """
-    Ask Gemini to locate a UI element described in natural language.
-    Returns the approximate location (e.g. 'top-left button', 'center of screen').
-    """
-    if img is None:
-        img = capture_screenshot()
-
-    b64 = image_to_base64(img)
-    prompt = (
+    return ask_about_image(
         f"Locate this UI element on the screen: '{description}'. "
-        "Describe its position (e.g. top-left, center, coordinates if visible). "
-        "If not found, say 'NOT FOUND'."
+        "Describe its position. If not found, say 'NOT FOUND'.",
+        img or capture_screenshot(),
     )
-    response = _vision_model.generate_content(
-        [prompt, {"mime_type": "image/jpeg", "data": b64}]
-    )
-    return response.text.strip()
 
 
 # ──────────────────────────────────────────────────────────────
@@ -164,10 +186,7 @@ def find_element(description: str, img: Optional[Image.Image] = None) -> str:
 # ──────────────────────────────────────────────────────────────
 
 class ScreenWatcher:
-    """
-    Runs a background thread that periodically captures the screen
-    and calls a callback with the latest analysis.
-    """
+    """Describes the screen in the background, only when it has changed."""
 
     def __init__(
         self,
@@ -177,44 +196,35 @@ class ScreenWatcher:
         self.interval = interval
         self.on_update = on_update
         self._thread: Optional[threading.Thread] = None
-        self._running = False
+        self._stop = threading.Event()
         self.latest_description: str = ""
         self.latest_image: Optional[Image.Image] = None
 
     def start(self):
-        """Start the background watching loop."""
-        if self._running:
+        if self._thread and self._thread.is_alive():
             return
-        self._running = True
+        self._stop.clear()
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
-        logger.info("ScreenWatcher started (interval=%.1fs)", self.interval)
 
     def stop(self):
-        """Stop the watcher."""
-        self._running = False
+        self._stop.set()
         if self._thread:
             self._thread.join(timeout=5)
-        logger.info("ScreenWatcher stopped")
 
     def _loop(self):
-        while self._running:
+        while not self._stop.is_set():
             try:
-                img = capture_screenshot()
-                desc = analyze_screen(img)
-                self.latest_description = desc
-                self.latest_image = img
-                if self.on_update:
-                    self.on_update(desc, img)
-                logger.debug("Screen updated: %s", desc[:80])
+                self._tick()
             except Exception as exc:
                 logger.error("ScreenWatcher error: %s", exc)
-            time.sleep(self.interval)
+            self._stop.wait(self.interval)
 
-    def get_context(self) -> str:
-        """Return the latest screen description (blocking if needed)."""
-        if not self.latest_description:
-            img = capture_screenshot()
-            self.latest_description = analyze_screen(img)
-            self.latest_image = img
-        return self.latest_description
+    def _tick(self):
+        img = capture_screenshot()
+        if self.latest_image is not None and not screens_differ(self.latest_image, img):
+            return
+        self.latest_description = analyze_screen(img)
+        self.latest_image = img
+        if self.on_update:
+            self.on_update(self.latest_description, img)
