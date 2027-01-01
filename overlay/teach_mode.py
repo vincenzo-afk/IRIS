@@ -2,7 +2,7 @@
 IRIS — TEACH Mode
 ==================
 When active, listens to the cursor position, grabs a small region
-around the cursor, and asks Gemini to explain what the user is hovering over.
+around the cursor, and asks the model to explain what the user is hovering over.
 Shows the explanation via the CursorWidget overlay.
 """
 
@@ -13,27 +13,21 @@ from typing import Optional
 
 from PIL import Image
 
-from core.vision import capture_screenshot, analyze_screen
-from overlay.cursor_widget import CursorWidget
 from core.automation import CursorTracker
-import google.generativeai as genai
-from config import GEMINI_API_KEY, GEMINI_VISION_MODEL
-from core.vision import image_to_base64
+from core.vision import ask_about_image, capture_frame, monitor_at
+from overlay.cursor_widget import CursorWidget
 
 logger = logging.getLogger(__name__)
-genai.configure(api_key=GEMINI_API_KEY)
 
-_model = genai.GenerativeModel(GEMINI_VISION_MODEL)
-
-HOVER_REGION_SIZE = 200       # px around cursor to crop
-HOVER_DEBOUNCE_SEC = 1.5      # Wait before triggering explanation
+HOVER_REGION_SIZE = 320       # px around cursor to crop
+HOVER_DEBOUNCE_SEC = 0.7      # Wait before triggering explanation
 MIN_MOVE_THRESHOLD = 40       # Minimum pixel movement before re-triggering
 
 
 class TeachMode:
     """
     TEACH mode manager.
-    Polls cursor position; when cursor settles, asks Gemini to explain the UI element.
+    Polls cursor position; when cursor settles, asks the model to explain the UI element.
     """
 
     def __init__(self, widget: CursorWidget):
@@ -80,14 +74,15 @@ class TeachMode:
                     self._settled_since = 0.0   # Don't re-trigger immediately
                     self._explain_hover(cx, cy)
 
-            time.sleep(0.2)
+            time.sleep(0.1)
 
     def _explain_hover(self, x: int, y: int):
-        """Capture a region around (x, y) and ask Gemini to explain it."""
+        """Capture a region around (x, y) and ask the model to explain it."""
         try:
-            img = capture_screenshot()
-            region = self._crop_region(img, x, y)
-            b64 = image_to_base64(region)
+            frame = capture_frame(monitor_at(x, y), full_size=True)
+            scale = frame.image.width / frame.width       # >1 on Retina displays
+            region = self._crop_region(
+                frame.image, int((x - frame.left) * scale), int((y - frame.top) * scale))
 
             prompt = (
                 "The user is hovering their cursor over a part of the screen. "
@@ -97,10 +92,7 @@ class TeachMode:
                 "If it's unknown or just background, say 'Nothing notable here.'"
             )
 
-            response = _model.generate_content(
-                [prompt, {"mime_type": "image/jpeg", "data": b64}]
-            )
-            explanation = response.text.strip()
+            explanation = ask_about_image(prompt, region)
 
             if "nothing notable" not in explanation.lower():
                 self.widget.show_message(f"💡 {explanation}", duration_ms=5000)

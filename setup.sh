@@ -45,8 +45,8 @@ if [ ! -f ".env" ]; then
     echo "     Created .env from .env.example"
     echo ""
     echo "┌─────────────────────────────────────────────────────┐"
-    echo "│  ACTION REQUIRED: Edit .env and add your API keys   │"
-    echo "│  → GEMINI_API_KEY (https://aistudio.google.com)     │"
+    echo "│  NEXT: start IRIS and add an API key in Settings    │"
+    echo "│  → or put it in .env                                │"
     echo "└─────────────────────────────────────────────────────┘"
 else
     echo "     .env already exists"

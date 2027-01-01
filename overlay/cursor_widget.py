@@ -152,7 +152,7 @@ class CursorWidget:
             self._root.after_cancel(self._auto_hide_job)
         self._auto_hide_job = self._root.after(duration_ms, self._root.withdraw)
 
-    def _on_mouse_move(self, x, y):
+    def _on_mouse_move(self, x, y, *_):
         self._cursor_x = x
         self._cursor_y = y
         # Move visible window if shown

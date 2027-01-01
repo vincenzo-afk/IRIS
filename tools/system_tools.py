@@ -9,10 +9,45 @@ import logging
 import os
 import platform
 import subprocess
-from typing import Optional
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 _SYSTEM = platform.system()
+
+
+def open_url(url: str) -> str:
+    """Open a web address in the default browser."""
+    import webbrowser
+    if not url.lower().startswith(("http://", "https://")):
+        raise ValueError("only http(s) URLs can be opened")
+    webbrowser.open(url)
+    return f"Opened {url}"
+
+
+_WINDOWS_APPS = {
+    "calculator": "calc", "file explorer": "explorer", "explorer": "explorer",
+    "terminal": "wt", "command prompt": "cmd", "task manager": "taskmgr",
+    "paint": "mspaint", "settings": "ms-settings:", "edge": "msedge",
+    "microsoft edge": "msedge", "google chrome": "chrome", "word": "winword",
+    "powerpoint": "powerpnt", "vs code": "code", "visual studio code": "code",
+}
+
+
+def _start_windows(app_name: str):
+    """Try the name directly, then the closest Start menu shortcut."""
+    target = _WINDOWS_APPS.get(app_name.strip().lower(), app_name)
+    try:
+        os.startfile(target)
+        return
+    except OSError:
+        pass
+    matches = []
+    for root in (os.environ.get("APPDATA", ""), os.environ.get("PROGRAMDATA", "")):
+        menu = Path(root, "Microsoft", "Windows", "Start Menu", "Programs")
+        matches += [p for p in menu.rglob("*.lnk") if app_name.strip().lower() in p.stem.lower()]
+    if not matches:
+        raise FileNotFoundError(f"no installed app matches '{app_name}'")
+    os.startfile(min(matches, key=lambda p: len(p.stem)))
 
 
 def open_app(app_name: str) -> str:
@@ -32,14 +67,14 @@ def open_app(app_name: str) -> str:
                 # Fall back to Spotlight-style open
                 subprocess.Popen(["open", app_name])
         elif _SYSTEM == "Windows":
-            os.startfile(app_name)
+            _start_windows(app_name)
         else:
             subprocess.Popen([app_name])
 
         return f"Opened '{app_name}' successfully"
     except Exception as exc:
         logger.error("open_app failed: %s", exc)
-        return f"Failed to open '{app_name}': {exc}"
+        return f"Error: could not open '{app_name}': {exc}"
 
 
 def get_clipboard() -> str:
