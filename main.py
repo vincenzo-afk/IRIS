@@ -92,6 +92,9 @@ class IRIS:
 
     def _init_agent(self, control=True, on_confirm=None):
         from core.agent import IRISAgent
+        if control:
+            from core.elements import warm_up
+            warm_up()
         self.agent = IRISAgent(control=control, on_confirm=on_confirm)
         logger.info("Agent brain online")
 

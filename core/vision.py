@@ -10,8 +10,8 @@ import logging
 import os
 import threading
 import time
-from dataclasses import dataclass
-from typing import Callable, Optional, Tuple
+from dataclasses import dataclass, field
+from typing import Callable, List, Optional, Tuple
 
 import mss
 from PIL import Image, ImageChops
@@ -22,6 +22,7 @@ from config import (
     SETTLE_TIMEOUT,
     settings,
 )
+from core.elements import Element
 
 logger = logging.getLogger(__name__)
 _local = threading.local()     # mss handles must stay on the thread that made them
@@ -40,6 +41,7 @@ class Frame:
     width: int
     height: int
     thumb: Optional[Image.Image] = None      # small copy for change detection
+    elements: List[Element] = field(default_factory=list)
 
     def to_screen(self, x: float, y: float, pixels: bool = False) -> Tuple[int, int]:
         """

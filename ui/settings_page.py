@@ -22,6 +22,7 @@ SECTIONS = [
         ("instructions", "Standing instructions", "long", "Added to every request, e.g. tone or favourite apps."),
         ("confirm", "Ask before", ["important", "every action"],
          "Important relies on the AI noticing risky steps. Every action always asks."),
+        ("yield_to_user", "Pause when I use the mouse or keyboard", "switch", "Windows only."),
         ("max_steps", "Step limit per task", (5, 100), ""),
         ("parallel_tasks", "Tasks at once", (1, 8), ""),
         ("use_memory", "Remember past sessions", "switch", ""),
@@ -29,6 +30,8 @@ SECTIONS = [
     ("Speed and accuracy", [
         ("reasoning", "Thinking", ["default", "none", "minimal", "low", "medium", "high"],
          "Lower is faster. If a model rejects the level, its own default is used."),
+        ("use_elements", "Click by button name", "switch",
+         "Reads button names and exact positions from the app in front. Windows only."),
         ("image_width", "Screenshot width", (800, 2560), "Smaller is faster, larger reads small text better."),
         ("image_quality", "Screenshot quality", (40, 95), ""),
         ("coordinates", "Click coordinates", ["auto", "normalized", "pixels"],

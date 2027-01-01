@@ -34,6 +34,10 @@ IRIS is a desktop assistant that sees your screen, answers questions about it, a
 - **Any provider.** Gemini, OpenAI, Anthropic, OpenRouter, Groq, Mistral, xAI, Together, Ollama, LM Studio, or any OpenAI-compatible URL. The model must support images and tool calling.
 - **Several tasks at once.** Questions, searches and page reads run side by side. Tasks that need the mouse and keyboard take turns, because there is only one of each.
 - **Batched actions.** The model can click many points, type and press keys in a single turn instead of one model call per click.
+- **Exact clicks on Windows.** IRIS reads the names and positions of buttons, links and fields from the app in front, so the model can click by name instead of estimating pixels. It falls back to the screenshot when an app exposes nothing.
+- **You stay in charge.** On Windows, IRIS pauses when you touch the mouse or keyboard, then looks again before continuing. Press **Adjust** on a running task to change its direction.
+- **Shows you where.** Ask "where do I change this?" and IRIS can draw a labelled box on the screen.
+- **Routines.** Save a request and run it with one click, or daily at a set time while the app is open.
 - **Live detail.** Every action, its result, the elapsed time and the step count are visible, and every task can be stopped.
 - **Approvals.** IRIS asks before consequential actions, or before every action if you prefer.
 
@@ -136,17 +140,18 @@ python main.py --mode watch                       # describes the screen when it
 |---|---|
 | Ctrl+Alt+Space | Quick bar, from any app |
 | Ctrl+Alt+X | Stop everything |
+| Esc twice, while IRIS is acting | Stop that task (Windows) |
 | Mouse to the top-left corner | Stop the task using the mouse |
 
 ### Agent tools
 
 | Group | Tools |
 |---|---|
-| Mouse | `click` (single, double, triple), `click_many`, `drag`, `move_mouse`, `scroll` |
+| Mouse | `click_elements`, `click` (single, double, triple), `click_many`, `drag`, `move_mouse`, `scroll` |
 | Keyboard | `type_text`, `press_key`, `hotkey`, `get_clipboard` |
 | Apps and web | `open_app`, `open_url`, `web_search`, `scrape_url` |
 | To-do list | `add_task`, `list_tasks`, `mark_task_done` |
-| Flow | `wait`, `confirm_action` |
+| Flow | `wait`, `confirm_action`, `highlight` |
 
 ### Rebuild the showcase video
 
@@ -190,10 +195,13 @@ IRIS/
 │   ├── llm.py                   # Provider list and streaming client
 │   ├── vision.py                # Capture, coordinates, settle detection
 │   ├── automation.py            # Mouse, keyboard and clipboard
+│   ├── elements.py              # Button names and positions (Windows)
+│   ├── routines.py              # Saved and scheduled requests
 │   ├── memory.py                # Local memory store
 │   └── voice.py                 # Speech in and out
 ├── ui/
 │   ├── app.py                   # Main window, quick bar, status strip
+│   ├── routines_page.py         # Routines
 │   └── settings_page.py         # Settings
 ├── tests/                       # Automated tests
 ├── overlay/
@@ -222,7 +230,8 @@ Runtime directories such as `venv/`, `logs/`, `screenshots/`, and `data/` are cr
 
 - In the default approval mode, IRIS relies on the AI model to recognise a consequential action. Choose **Ask before: every action** for a guarantee.
 - It works from screenshots, not a live video feed.
-- Control of the mouse and keyboard is shared with you: using them during a task can disrupt it.
+- Pausing for your input, Esc twice and clicking by name work on Windows only. Elsewhere, using the mouse during a task can disrupt it.
+- Scheduled routines run only while the app is open, and are skipped if missed by more than five minutes.
 - Hiding IRIS's own status strip from screenshots works on Windows 10 2004 and later only.
 - Linux on Wayland restricts global hotkeys, input and capture.
 

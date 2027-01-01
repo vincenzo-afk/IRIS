@@ -78,6 +78,8 @@ class Settings:
     image_width: int = 1440         # screenshots are shrunk to this before upload
     image_quality: int = 75
     use_memory: bool = True
+    use_elements: bool = True       # read button names and positions (Windows)
+    yield_to_user: bool = True      # pause while the user touches mouse or keyboard
     speak_replies: bool = False
     tts_engine: str = "pyttsx3"     # pyttsx3 / elevenlabs / gtts
     theme: str = "dark"             # dark / light / system

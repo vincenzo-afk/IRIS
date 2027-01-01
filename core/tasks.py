@@ -9,7 +9,7 @@ import itertools
 import logging
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional
 
 from config import settings
@@ -42,13 +42,17 @@ class Task:
 class TaskManager:
     """
     on_event(kind, task, data) is called from worker threads. Kinds:
-    queued, started, text (data=str), step (data=(action, result)), desktop (data=bool), finished.
+    queued, started, text (data=str), step (data=(action, result)), finished.
     on_confirm(task, action) -> bool may block its worker until the user answers.
     """
 
-    def __init__(self, on_event: Callable, on_confirm: Callable[[Task, str], bool]):
+    def __init__(self, on_event: Callable, on_confirm: Callable[[Task, str], bool],
+                 on_desktop: Optional[Callable[[bool], Optional[bool]]] = None,
+                 on_highlight: Optional[Callable] = None):
         self.on_event = on_event
         self.on_confirm = on_confirm
+        self.on_desktop = on_desktop
+        self.on_highlight = on_highlight
         self.tasks: Dict[int, Task] = {}
         self.history: List[dict] = []
         self._ids = itertools.count(1)
@@ -57,9 +61,10 @@ class TaskManager:
     def submit(self, goal: str, control: bool = True) -> Task:
         with self._lock:
             # Tasks running side by side each get their own copy of the conversation.
-            task = Task(next(self._ids), goal, IRISAgent(control, history=list(self.history)))
+            task = Task(next(self._ids), goal, IRISAgent(
+                control, on_desktop=self.on_desktop, on_highlight=self.on_highlight,
+                history=list(self.history)))
             task.agent.on_confirm = lambda action: self.on_confirm(task, action)
-            task.agent.on_desktop = lambda active: self.on_event("desktop", task, active)
             self.tasks[task.id] = task
         self.on_event("queued", task, None)
         self._start_waiting()

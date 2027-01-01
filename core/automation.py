@@ -7,7 +7,7 @@ Mouse, keyboard and clipboard, in real desktop coordinates on any monitor.
 import logging
 import platform
 import time
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 if platform.system() == "Windows":
     # Must happen before any window or capture, or scaled displays misplace clicks.
@@ -17,7 +17,7 @@ if platform.system() == "Windows":
     except OSError:
         pass       # already set
 
-from pynput import mouse as pynput_mouse
+from pynput import keyboard as pynput_keyboard, mouse as pynput_mouse
 from pynput.keyboard import Controller as KeyboardController, Key, KeyCode
 from pynput.mouse import Button, Controller as MouseController
 
@@ -153,6 +153,73 @@ def get_clipboard() -> str:
 def set_clipboard(text: str):
     import pyperclip
     pyperclip.copy(text)
+
+
+# ──────────────────────────────────────────────────────────────
+# NOTICING THE USER
+# ──────────────────────────────────────────────────────────────
+
+class UserInput:
+    """
+    While IRIS controls the desktop, notices when the person uses the mouse or
+    keyboard. Only the time of the last input is kept, never what was typed.
+    """
+
+    DOUBLE_ESC = 0.6
+
+    def __init__(self):
+        self.last = 0.0
+        self._last_esc = 0.0
+        self._listeners: list = []
+        self._on_stop: Callable[[], None] = lambda: None
+
+    def begin(self, on_stop: Callable[[], None]):
+        """Start watching. Esc pressed twice calls on_stop."""
+        self.reset()
+        self._on_stop = on_stop
+        if platform.system() != "Windows":
+            return      # elsewhere IRIS's own input can't reliably be told apart
+        mouse = pynput_mouse.Listener(
+            on_move=lambda x, y, injected: self._moved(x, y, injected),
+            on_click=lambda x, y, button, pressed, injected: self._touched(injected),
+            on_scroll=lambda x, y, dx, dy, injected: self._touched(injected))
+        keys = pynput_keyboard.Listener(on_press=self._pressed)
+        self._listeners = [mouse, keys]
+        for listener in self._listeners:
+            listener.start()
+        for listener in self._listeners:
+            listener.wait()
+
+    def end(self):
+        for listener in self._listeners:
+            listener.stop()
+        self._listeners = []
+
+    def reset(self):
+        self.last = self._last_esc = 0.0
+
+    def active_within(self, seconds: float) -> bool:
+        return time.monotonic() - self.last < seconds
+
+    def _touched(self, injected: bool):
+        if not injected:
+            self.last = time.monotonic()
+
+    def _moved(self, x, y, injected):
+        # Ignore echoes of IRIS's own positioning and tiny desk bumps.
+        if _placed is None or abs(x - _placed[0]) + abs(y - _placed[1]) > 12:
+            self._touched(injected)
+
+    def _pressed(self, key, injected):
+        self._touched(injected)
+        if key == Key.esc and not injected:
+            now = time.monotonic()
+            if now - self._last_esc < self.DOUBLE_ESC:
+                self._on_stop()
+            self._last_esc = now
+
+
+user_input = UserInput()
 
 
 # ──────────────────────────────────────────────────────────────

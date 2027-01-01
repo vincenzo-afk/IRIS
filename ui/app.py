@@ -12,6 +12,8 @@ import logging
 import platform
 import queue
 import threading
+import tkinter as tk
+from datetime import datetime
 from typing import Dict, Optional
 
 import core.automation  # noqa: F401  (sets DPI awareness before any window exists)
@@ -19,7 +21,9 @@ import customtkinter as ctk
 
 from config import settings
 from core.llm import Cancelled, PROVIDERS, get_api_key
+from core import elements, routines
 from core.tasks import Task, TaskManager
+from ui.routines_page import RoutinesPage
 from ui.settings_page import SettingsPage
 
 logger = logging.getLogger(__name__)
@@ -43,7 +47,7 @@ def pretty_hotkey(spec: str) -> str:
     return "+".join(p.strip("<>").capitalize() for p in spec.split("+"))
 
 
-def hide_from_capture(window):
+def hide_from_capture(window, hidden: bool = True):
     """Keep a window out of screenshots (Windows 10 2004+; a no-op elsewhere)."""
     if platform.system() != "Windows":
         return
@@ -52,24 +56,28 @@ def hide_from_capture(window):
     user32 = ctypes.windll.user32
     user32.GetAncestor.restype = ctypes.c_void_p
     hwnd = user32.GetAncestor(ctypes.c_void_p(window.winfo_id()), 2)
-    user32.SetWindowDisplayAffinity(ctypes.c_void_p(hwnd), 0x11)
+    user32.SetWindowDisplayAffinity(ctypes.c_void_p(hwnd), 0x11 if hidden else 0)
 
 
 class TaskRow(ctk.CTkFrame):
-    def __init__(self, parent, task: Task, on_stop):
+    def __init__(self, parent, task: Task, on_stop, on_steer):
         super().__init__(parent, fg_color="transparent")
         self.task = task
         self.grid_columnconfigure(0, weight=1)
         goal = task.goal if len(task.goal) <= 60 else task.goal[:59] + "…"
         ctk.CTkLabel(self, text=goal, font=(FONT, 13), text_color=TEXT, anchor="w",
-                     justify="left", wraplength=180).grid(row=0, column=0, sticky="ew")
+                     justify="left", wraplength=120).grid(row=0, column=0, sticky="ew")
         self.status = ctk.CTkLabel(self, text="", font=(FONT, 12), anchor="w", height=18)
         self.status.grid(row=1, column=0, sticky="ew")
         self.stop = ctk.CTkButton(self, text="Stop", width=48, height=26, font=(FONT, 12),
                                   fg_color="transparent", border_width=1, text_color=TEXT,
                                   border_color=MUTED, hover_color=SURFACE,
                                   command=lambda: on_stop(task.id))
-        self.stop.grid(row=0, column=1, rowspan=2, padx=(8, 0))
+        self.stop.grid(row=0, column=2, rowspan=2, padx=(4, 0))
+        self.steer = ctk.CTkButton(self, text="Adjust", width=54, height=26, font=(FONT, 12),
+                                   fg_color="transparent", text_color=MUTED, hover_color=SURFACE,
+                                   command=lambda: on_steer(task))
+        self.steer.grid(row=0, column=1, rowspan=2, padx=(4, 0))
         self.refresh()
 
     def refresh(self):
@@ -81,6 +89,7 @@ class TaskRow(ctk.CTkFrame):
         self.status.configure(text=label, text_color=color)
         if not self.task.active:
             self.stop.grid_remove()
+            self.steer.grid_remove()
 
 
 class App(ctk.CTk):
@@ -97,7 +106,10 @@ class App(ctk.CTk):
         self._was_minimized = False
         self._prompts: Dict[int, tuple] = {}
         self._closing = False
-        self.manager = TaskManager(self._on_event, self._on_confirm)
+        self._steering: Optional[Task] = None
+        self._routines = routines.load()
+        self.manager = TaskManager(self._on_event, self._on_confirm, self._on_desktop,
+                                   lambda *box: self.post(lambda: self._highlight(*box)))
 
         self._build()
         self._build_strip()
@@ -106,6 +118,7 @@ class App(ctk.CTk):
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.after(30, self._drain)
         self.after(1000, self._tick)
+        elements.warm_up()
         self.entry.focus_set()
         if PROVIDERS[settings.provider].key_env and not get_api_key(settings.provider):
             self.show("Settings")
@@ -129,7 +142,7 @@ class App(ctk.CTk):
                                         anchor="w", justify="left", wraplength=230)
         self.model_label.grid(row=1, column=0, padx=18, pady=(0, 12), sticky="ew")
         self.tabs = ctk.CTkSegmentedButton(
-            side, values=["Chat", "Settings"], command=self.show, font=(FONT, 13),
+            side, values=["Chat", "Routines", "Settings"], command=self.show, font=(FONT, 13),
             selected_color="#0f766e", selected_hover_color="#115e59",
             unselected_color="#4a5654", unselected_hover_color="#5b6b69",
             fg_color="#4a5654", text_color="#ffffff")
@@ -181,7 +194,11 @@ class App(ctk.CTk):
                       fg_color="transparent", text_color=MUTED, hover_color=PANEL,
                       command=self._clear).pack(side="right")
 
+        self.steer_note = ctk.CTkButton(options, text="", height=26, font=(FONT, 12),
+                                        fg_color="#0f766e", hover_color="#115e59",
+                                        text_color="#ffffff", command=lambda: self._steer(None))
         self.settings_page = SettingsPage(self, on_saved=self.apply_settings)
+        self.routines_page = RoutinesPage(self, self._routines, self._run_routine)
         self.show("Chat")
 
     def _build_strip(self):
@@ -217,10 +234,10 @@ class App(ctk.CTk):
 
     def show(self, page: str):
         self.tabs.set(page)
-        shown, hidden = ((self.chat, self.settings_page) if page == "Chat"
-                         else (self.settings_page, self.chat))
-        hidden.grid_forget()
-        shown.grid(row=0, column=1, sticky="nsew")
+        pages = {"Chat": self.chat, "Routines": self.routines_page, "Settings": self.settings_page}
+        for other in pages.values():
+            other.grid_forget()
+        pages[page].grid(row=0, column=1, sticky="nsew")
 
     # ── Settings ────────────────────────────────────────────────
 
@@ -232,7 +249,7 @@ class App(ctk.CTk):
         problem = self._register_hotkeys()
         self.hint.configure(text=problem or (
             f"{pretty_hotkey(settings.hotkey_open)} opens the quick bar.\n"
-            f"{pretty_hotkey(settings.hotkey_stop)} or the mouse in the top-left corner stops IRIS."))
+            f"{pretty_hotkey(settings.hotkey_stop)}, or Esc twice while IRIS is acting, stops it."))
 
     def _register_hotkeys(self) -> str:
         from pynput import keyboard
@@ -256,7 +273,39 @@ class App(ctk.CTk):
         text = entry.get().strip()
         if text:
             entry.delete(0, "end")
-            self.manager.submit(text, control=bool(self.control.get()))
+            task = self._steering
+            if entry is self.entry and task and task.active:
+                task.agent.steer(text)
+                self._append(f"\nYou added: {text}\n", self._marks[task.id])
+                self._steer(None)
+            else:
+                self._submit(text)
+
+    def _submit(self, text: str):
+        hide_from_capture(self)       # so IRIS sees what is behind its own window
+        self.manager.submit(text, control=bool(self.control.get()))
+
+    def _steer(self, task: Optional[Task]):
+        """Send the next message to a running task instead of starting a new one."""
+        self._steering = task
+        if task:
+            self.show("Chat")
+            self.steer_note.configure(text=f"Adjusting: {task.goal[:40]}   ✕")
+            self.steer_note.pack(side="left", padx=12)
+            self.entry.focus_set()
+        else:
+            self.steer_note.pack_forget()
+
+    def _run_routine(self, routine: routines.Routine):
+        self.show("Chat")
+        self._submit(routine.goal)
+
+    def _run_due_routines(self):
+        now = datetime.now()
+        for routine in routines.due(self._routines, now):
+            routine.last_run = now.date().isoformat()
+            routines.save(self._routines)
+            self._run_routine(routine)
 
     def _open_quick(self):
         width = self.quick.winfo_reqwidth()
@@ -293,7 +342,7 @@ class App(ctk.CTk):
     def _heard(self, text: str, problem: str):
         self.talk.configure(state="normal", text="Talk")
         if text:
-            self.manager.submit(text, control=bool(self.control.get()))
+            self._submit(text)
         else:
             self._append(f"\n{problem or 'I did not hear anything. Try again.'}\n")
 
@@ -348,13 +397,14 @@ class App(ctk.CTk):
         for row in self._rows.values():
             if row.task.active:
                 row.refresh()
+        self._run_due_routines()
         if not self._closing:
             self.after(1000, self._tick)
 
     def _handle(self, kind: str, task: Task, data):
         if kind == "queued":
             self.no_tasks.grid_forget()
-            self._rows[task.id] = row = TaskRow(self.task_list, task, self.manager.cancel)
+            self._rows[task.id] = row = TaskRow(self.task_list, task, self.manager.cancel, self._steer)
             row.grid(sticky="ew", padx=4, pady=(0, 12))
             self._append(f"\nYou: {task.goal}\n")
             mark = self._marks[task.id] = f"task{task.id}"
@@ -371,11 +421,13 @@ class App(ctk.CTk):
             self._append(f"\n› {line}\n", mark, "step")
             if task.agent._owns_desktop and not self._prompts:
                 self._show_strip(f"IRIS: {action[:90]}")
-        elif kind == "desktop":
-            self._desktop_changed(data)
         elif kind == "finished":
-            self._prompts.pop(task.id, None)
-            self._next_prompt()
+            if self._prompts.pop(task.id, None):
+                self._next_prompt()
+            if self._steering is task:
+                self._steer(None)
+            if not any(t.active for t in self.manager.tasks.values()):
+                hide_from_capture(self, False)
             if task.status != "done":
                 self._append(task.result, mark)
             self._append("\n", mark)
@@ -384,10 +436,51 @@ class App(ctk.CTk):
                 speak_async(task.result)
         self._rows[task.id].refresh()
 
+    def _on_desktop(self, active: bool) -> bool:
+        """
+        Worker thread. Returns once the window is out of the way, so the first
+        click can't land on it. On Windows it was never in the screenshot;
+        elsewhere the model must look again.
+        """
+        if self._closing:
+            return False
+        done = threading.Event()
+        self.post(lambda: (self._desktop_changed(active), done.set()))
+        if active:
+            done.wait(2)
+        return active and platform.system() != "Windows" and not self._was_minimized
+
+    def _highlight(self, left, top, width, height, label, seconds=6):
+        """A box of four thin windows, so clicks inside it still reach the app."""
+        edge, parts = 4, []
+        for w, h, x, y in ((width, edge, left, top), (width, edge, left, top + height - edge),
+                           (edge, height, left, top), (edge, height, left + width - edge, top)):
+            part = tk.Toplevel(self, bg="#f59e0b")
+            part.overrideredirect(True)
+            part.attributes("-topmost", True)
+            part.geometry(f"{max(w, edge)}x{max(h, edge)}{x:+d}{y:+d}")
+            parts.append(part)
+        if label:
+            note = tk.Toplevel(self, bg="#f59e0b")
+            note.overrideredirect(True)
+            note.attributes("-topmost", True)
+            tk.Label(note, text=label, bg="#f59e0b", fg="#1c1300", font=(FONT, 11, "bold"),
+                     wraplength=360, justify="left", padx=8, pady=4).pack()
+            note.update_idletasks()
+            y = top + height + 4
+            if y + note.winfo_reqheight() > self.winfo_screenheight():
+                y = top - note.winfo_reqheight() - 4
+            note.geometry(f"{left:+d}{y:+d}")
+            parts.append(note)
+        for part in parts:
+            hide_from_capture(part)
+            part.after(seconds * 1000, part.destroy)
+
     def _desktop_changed(self, active: bool):
         if active:
             self._was_minimized = self.state() == "iconic"
             self.iconify()       # get out of the way of the clicks
+            self.update_idletasks()
             self._show_strip("IRIS is using the mouse and keyboard")
         else:
             self.strip.withdraw()
@@ -403,7 +496,7 @@ class App(ctk.CTk):
             self.allow.pack(side="right", padx=(0, 12), pady=10)
             self.deny.pack(side="right", padx=(0, 8), pady=10)
         else:
-            text += f"   ({pretty_hotkey(settings.hotkey_stop)} to stop)"
+            text += f"   ({pretty_hotkey(settings.hotkey_stop)} or Esc twice to stop)"
         self.strip_text.configure(text=text)
         self.strip.update_idletasks()
         width = self.strip.winfo_reqwidth()

@@ -11,7 +11,8 @@ class Harness:
     def __init__(self, count):
         self.left, self.done = count, threading.Event()
         self.events = []
-        self.manager = TaskManager(self.event, lambda task, action: True)
+        self.desktop = []
+        self.manager = TaskManager(self.event, lambda task, action: True, self.desktop.append)
 
     def event(self, kind, task, data):
         self.events.append((kind, task.id, data))
@@ -58,7 +59,7 @@ def test_desktop_tasks_never_overlap(provider, desktop, monkeypatch):
     assert h.done.wait(15)
     assert overlaps == [False] * 4
     # each task's hold on the desktop is released before the next one starts
-    assert [d for kind, _, d in h.events if kind == "desktop"] == [True, False, True, False]
+    assert h.desktop == [True, False, True, False]
 
 
 def test_queue_limit_and_stop_all(provider, desktop, monkeypatch):

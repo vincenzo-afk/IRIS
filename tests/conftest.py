@@ -12,7 +12,7 @@ import pytest
 from PIL import Image
 
 from config import settings
-from core import agent, automation, llm, memory, vision
+from core import automation, elements, llm, memory, vision
 
 
 class FakeProvider:
@@ -47,7 +47,7 @@ class FakeProvider:
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_port}/v1"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True).start()
 
 
 def text(value, delay=0.0):
@@ -66,7 +66,8 @@ def provider(monkeypatch, tmp_path):
     fake = FakeProvider()
     for name, value in dict(provider="LM Studio (local)", base_url=fake.url, model="test-model",
                             reasoning="low", coordinates="normalized", confirm="important",
-                            parallel_tasks=3, max_steps=30, use_memory=False).items():
+                            parallel_tasks=3, max_steps=30, use_memory=False,
+                            use_elements=True, yield_to_user=True).items():
         monkeypatch.setattr(settings, name, value)
     monkeypatch.setattr(llm, "_cached", None)
     monkeypatch.setattr(memory, "DB_FILE", str(tmp_path / "memory.db"))
@@ -84,6 +85,9 @@ def desktop(monkeypatch):
     monkeypatch.setattr(vision, "monitor_at", lambda x, y: {})
     monkeypatch.setattr(vision, "capture_frame", lambda *a, **k: frame)
     monkeypatch.setattr(vision, "wait_until_settled", lambda *a, **k: frame)
+    monkeypatch.setattr(elements, "read_elements", lambda monitor: [
+        elements.Element("button", "Save", 300, 400), elements.Element("field", "", 500, 600)])
+    monkeypatch.setattr(automation.user_input, "begin", lambda on_stop: automation.user_input.reset())
     for name in ("click", "click_many", "type_text", "press_key", "hotkey", "scroll", "drag"):
         monkeypatch.setattr(automation, name,
                             lambda *a, _n=name, **k: log.append((_n, *a, *k.values())))
